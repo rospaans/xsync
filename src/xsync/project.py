@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import __version__, sent as sent_record
 from .config import DEFAULT_INTERVAL, PLACEHOLDER_REMOTE, resolve_in_project, write_temp_file
-from .excludes import make_excluded_checker
+from .excludes import make_excluded_checker, rsync_patterns
 from .output import clock, emit, state, warn
 from .remote import SSH_COMMAND, is_ssh_remote, normalize_remote, unsafe_remote_reason
 from .rsync import (
@@ -286,7 +286,7 @@ class Project:
     @contextlib.contextmanager
     def excludes(self):
         """The exclude list as a file for rsync, removed again afterwards."""
-        path = write_temp_file("exclude", self.exclude_patterns)
+        path = write_temp_file("exclude", rsync_patterns(self.root, self.exclude_patterns, self.is_excluded))
         try:
             yield path
         finally:

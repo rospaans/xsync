@@ -8,9 +8,9 @@ import time
 
 import pytest
 
-from xsync import output as output_module, remote as remote_module, rsync as rsync_module
+from xsync import excludes as excludes_module, output as output_module, remote as remote_module, rsync as rsync_module
 from xsync.output import state as run_state
-from helpers import RSYNC, needs_gnu_rsync, needs_rsync, tree
+from helpers import EXCLUDES, RSYNC, needs_gnu_rsync, needs_rsync, tree
 
 
 NASTY_NAMES = [
@@ -354,3 +354,58 @@ def test_temporary_files_stay_out_of_the_project(project, tmp_path, monkeypatch)
     assert list(scratch.iterdir()) == []                                 # and is gone afterwards
     assert project.local_files() == before                               # nothing was written to the project
     assert tree(project.dst) == {"a.txt", "sub/b.txt"}
+
+
+@needs_rsync
+def test_full_sync_leaves_out_claude_code_sandbox_leftovers(project):
+    src, dst = project.src, project.dst
+    (src / "sub" / ".claude" / ".cc-writes").mkdir(parents=True)
+    (src / ".bashrc").write_text("")
+    (src / ".mcp.json").write_text("{}")
+    is_excluded = excludes_module.make_excluded_checker(src, EXCLUDES)
+    project.exclude_file.write_text("\n".join(excludes_module.rsync_patterns(src, EXCLUDES, is_excluded)) + "\n")
+    assert project.sync() == 0
+    assert tree(dst) == {"a.txt", "sub/b.txt", ".mcp.json"}
+    assert not (dst / "sub" / ".claude").exists()
+
+
+def fake_rsync(tmp_path, output: str, code: int) -> str:
+    """A script that prints what rsync would and exits with its code, whatever it is given."""
+    script = tmp_path / "fake-rsync"
+    script.write_text(f"#!/bin/sh\ncat <<'END'\n{output}\nEND\nexit {code}\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+REFUSED_PERMISSIONS = """\
+>f+++++++++ test.md
+rsync: [receiver] failed to set permissions on "/proc/self/fd/4/test.md": Operation not permitted (1)
+rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1412) [sender=3.4.1]"""
+
+
+@pytest.mark.parametrize("pretty", [True, False])
+def test_refused_permissions_are_no_problem_with_no_perms(tmp_path, monkeypatch, capsys, pretty):
+    """A network share refuses rsync setting the permissions of a new file, even with --no-perms."""
+    monkeypatch.setattr(run_state, "pretty", pretty)
+    rsync = fake_rsync(tmp_path, REFUSED_PERMISSIONS, 23)
+    assert rsync_module.run_rsync([rsync, "-a", "--no-perms", "src/", "dst/"]) == 0
+    out = capsys.readouterr().out
+    assert "test.md" in out
+    assert "permissions" not in out and "code 23" not in out
+
+
+@pytest.mark.parametrize("pretty", [True, False])
+def test_refused_permissions_are_reported_without_no_perms(tmp_path, monkeypatch, capsys, pretty):
+    monkeypatch.setattr(run_state, "pretty", pretty)
+    rsync = fake_rsync(tmp_path, REFUSED_PERMISSIONS, 23)
+    assert rsync_module.run_rsync([rsync, "-a", "src/", "dst/"]) == 23
+    assert "failed to set permissions" in capsys.readouterr().out
+
+
+def test_other_problems_still_count_with_no_perms(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(run_state, "pretty", True)
+    output = REFUSED_PERMISSIONS.replace("rsync error:", 'rsync: [receiver] mkstemp "x" failed: Permission denied (13)\nrsync error:')
+    rsync = fake_rsync(tmp_path, output, 23)
+    assert rsync_module.run_rsync([rsync, "-a", "--no-perms", "src/", "dst/"]) == 23
+    out = capsys.readouterr().out
+    assert "mkstemp" in out and "code 23" in out and "failed to set permissions" not in out

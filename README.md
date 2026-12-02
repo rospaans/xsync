@@ -28,6 +28,7 @@ xsync is now an interactive tool for SSH remotes. You run `xsync` in a terminal 
 - **Fail fast**: an unreachable SSH host (down, key not loaded, VPN off) shows as `OFFLINE` within seconds; xsync keeps running and retries.
 - **rsync flavor**: xsync uses `/opt/homebrew/bin/rsync` if present, else `rsync` from `PATH`. With anything other than GNU rsync 3.x it warns and shows rsync's raw output. An optional `rsync = "/path/to/rsync"` key overrides the choice (see Troubleshooting).
 - **Extra rsync flags**: optional `rsync_args = [...]` key, for example for server folders on storage that rejects permission, ownership or timestamp changes (see "Remotes on a network share").
+- **Claude Code's sandbox ignored**: the `.cc-writes` folders and empty stand-in files that its sandbox leaves in a project are never synced (see "Claude Code's sandbox").
 - **A package, not one script**: the code lives in `src/xsync/`, split by responsibility, with tests in `tests/`. See "Development".
 
 ## What it does
@@ -341,6 +342,17 @@ The `remote` field is an SSH target in the form `host:/path/`, where `host` is a
 
 Full syncs delete remote files that do not exist locally, so point `remote` at a folder used only for this project, and press `c` to compare before the first real sync. Files matching `exclude` are never deleted on the remote.
 
+### Claude Code's sandbox
+
+When Claude Code runs commands in its sandbox, it writes into the project: a `.claude/.cc-writes/` folder in every folder an agent works from, and, in a Linux sandbox such as a devcontainer, empty stand-ins for files it keeps agents from changing (`.bashrc`, `.gitconfig`, `.mcp.json`, `.vscode` and others). Those stand-ins appear and disappear with every command.
+
+xsync never syncs these, so they need no `exclude` entries:
+
+- a `.cc-writes` folder, anywhere;
+- a file or folder with one of those protected names that is empty: a file of 0 bytes, or a folder holding nothing but `.cc-writes`.
+
+A `.claude` folder with settings in it, or a `.mcp.json` with content, is a real file and is synced as usual. Add `/.claude/` to `exclude` if you want to keep the project's own Claude Code settings off the server.
+
 ## Setting up a new project
 
 This assumes the SSH alias exists (see "SSH setup").
@@ -402,7 +414,7 @@ xsync has no built-in setting for this, because what a share refuses differs fro
 
 | Error mentions | Add to `rsync_args` | Effect |
 |---|---|---|
-| `failed to set permissions` | `--no-perms` | Do not set permissions. |
+| `failed to set permissions` | `--no-perms` | Do not set permissions. rsync still sets them on each file it creates; with `--no-perms`, xsync does not report it when the share refuses that, since the file itself arrived. |
 | `chown` or `chgrp` | `--no-owner`, `--no-group` | Do not set ownership. |
 | `failed to set times` on a folder | `--omit-dir-times` | Do not set modification times on folders. |
 | `failed to set times` on a file | `--no-times`, `--checksum` | Do not set modification times on files, and detect changes by content instead. |

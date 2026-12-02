@@ -139,6 +139,25 @@ def test_watch_sends_edits_and_deletes(watched):
     assert not any("! " in line for line in project.log)
 
 
+def test_watch_leaves_out_claude_code_sandbox_leftovers(watched):
+    """An agent's sandbox makes and removes these in the project with every command it runs."""
+    project, dst = watched
+    time.sleep(0.5)
+    (project.root / "sub" / ".claude" / ".cc-writes").mkdir(parents=True)
+    (project.root / "sub" / ".claude" / ".cc-writes" / "staged").write_text("x")
+    (project.root / ".bashrc").write_text("")
+    (project.root / ".mcp.json").write_text("{}")            # a real file with a protected name
+    run_ticks(project, 2)
+    (project.root / ".bashrc").unlink()                      # the sandbox removes its stand-in again
+    run_ticks(project, 2)
+    assert tree(dst) == {"a.txt", "sub/b.txt", ".mcp.json"}
+    assert not (dst / "sub" / ".claude").exists()
+    assert not any("! " in line for line in project.log)
+
+    project.compare()                                        # and a comparison finds nothing to send
+    assert not any(".claude" in line or ".bashrc" in line for line in project.log)
+
+
 @needs_gnu_rsync
 def test_a_project_known_under_another_spelling_still_sees_its_changes(hub):
     """~/Documents/Projects for ~/Documents/projects: the watcher reports the spelling on disk."""

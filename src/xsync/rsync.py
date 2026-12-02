@@ -65,6 +65,23 @@ VANISHED_MESSAGES = ("file has vanished:", "WARNING: parent dir is absent", "rsy
 VANISHED_EXIT_CODE = 24
 
 
+# rsync's exit code when some files or attributes could not be transferred
+PARTIAL_EXIT_CODE = 23
+
+
+# Even with --no-perms, rsync sets the permissions of each file it creates. A server folder
+# on a network share (CIFS/SMB) refuses that, while the file itself arrives. Asked not to
+# set permissions, that refusal is no problem.
+PERMISSIONS_MESSAGE = "failed to set permissions on"
+NO_PERMS_FLAGS = ("--no-perms", "--no-p")
+PARTIAL_SUMMARY = "rsync error: some files/attrs were not transferred"
+
+
+def ignores_permissions(cmd: list[str]) -> bool:
+    """Whether rsync was asked not to set permissions (xsync puts rsync_args after -a)."""
+    return any(arg in NO_PERMS_FLAGS for arg in cmd)
+
+
 # rsync exit codes that mean the connection failed, so a retry can help:
 # socket I/O, protocol stream, timeouts, and ssh's own failure code
 CONNECTION_EXIT_CODES = {10, 12, 30, 35, 255}
@@ -95,10 +112,23 @@ def run_rsync(cmd: list[str], quiet: bool = False) -> int:
     counts = {"new": 0, "updated": 0, "deleted": 0}
     seen_messages = set()
     deleting_missing = "--delete-missing-args" in cmd
+    no_perms = ignores_permissions(cmd)
+    # Whether rsync complained about anything other than permissions it was told not to set
+    complaints = {"permissions": False, "other": False}
+
+    def complaint(line: str) -> bool:
+        """Note a complaint; True if it is about permissions only, so not worth showing."""
+        if no_perms and PERMISSIONS_MESSAGE in line:
+            complaints["permissions"] = True
+            return True
+        if line.startswith(PARTIAL_SUMMARY) and not complaints["other"]:
+            return complaints["permissions"]  # rsync's summary of the permission complaints
+        complaints["other"] = True
+        return False
 
     def handle(line: str):
         if not state.pretty:
-            if line.strip() and not quiet:
+            if line.strip() and not (line.startswith("rsync") and complaint(line)) and not quiet:
                 emit(line, "dim")
             return
         kind, text = parse_change(line)
@@ -106,8 +136,10 @@ def run_rsync(cmd: list[str], quiet: bool = False) -> int:
             counts[kind] += 1
             mark, color = CHANGE_MARKS[kind]
             emit(f"{mark} {text}", color, note="not synced" if dry_run else "")
-        elif kind == "message" and not quiet and text not in seen_messages:
+        elif kind == "message":
             if deleting_missing and text.startswith(VANISHED_MESSAGES):
+                return
+            if complaint(text) or quiet or text in seen_messages:
                 return
             seen_messages.add(text)
             warn(text)
@@ -141,6 +173,8 @@ def run_rsync(cmd: list[str], quiet: bool = False) -> int:
         handle(unfinished.decode("utf-8", "replace"))
     proc.stdout.close()
     rc = proc.wait()
+    if rc == PARTIAL_EXIT_CODE and complaints["permissions"] and not complaints["other"]:
+        rc = 0  # every file arrived; only the permissions were refused
     state.last_counts.update(counts)
     if not dry_run:
         state.changes += sum(counts.values())
