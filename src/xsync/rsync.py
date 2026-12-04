@@ -254,8 +254,9 @@ def sync_batch(batch: list[str], repo_root: Path, remote: str, dry_run: bool = F
     return 0 if delete_missing and rc == VANISHED_EXIT_CODE else rc
 
 
-def ssh_reachable(remote: str, rsync: list[str] = RSYNC, quiet: bool = False) -> bool:
-    """Check that the SSH host answers without prompting for a password.
+def start_probe(remote: str, rsync: list[str] = RSYNC, quiet: bool = True) -> subprocess.Popen:
+    """Start checking that the SSH host answers without prompting for a password; poll() gives
+    0 once it does. It runs in the background: an unreachable host can take many seconds to fail.
 
     Probes through rsync instead of running a remote command, so it also
     works with keys that are restricted to rsync (rrsync).
@@ -265,7 +266,12 @@ def ssh_reachable(remote: str, rsync: list[str] = RSYNC, quiet: bool = False) ->
     ssh = "ssh -T -o BatchMode=yes -o ConnectTimeout=5"
     cmd = [rsync[0], "-e", ssh, "--list-only", f"{host}:."]
     errors = subprocess.DEVNULL if quiet else None
-    return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=errors).returncode == 0
+    return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+
+
+def ssh_reachable(remote: str, rsync: list[str] = RSYNC, quiet: bool = False) -> bool:
+    """start_probe, waiting for the answer."""
+    return start_probe(remote, rsync, quiet).wait() == 0
 
 
 def missing_parent_dirs(rels: list[str], repo_root: Path) -> list[list[str]]:

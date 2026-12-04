@@ -42,15 +42,52 @@ def test_the_screen_stays_alive_while_rsync_runs(hub):
 def test_moving_around_works_while_a_sync_runs(hub, tmp_path):
     alpha = hub.projects[0]
     beta = hub.register(make_project_folder(tmp_path / "work" / "beta", "host:projects/beta/"))
-    keys = iter(["down", "o", "s", "b", "up", "w", None])
+    keys = iter(["down", "o", "s", "b", "up", "c", None])
     hub.screen.read_key = lambda timeout: next(keys)
     assert hub.while_waiting(alpha, 1.0) is False         # nothing here cancels the sync
     assert hub.view is None and hub.selected == hub.projects.index(alpha)
     assert any("s is not run while alpha is busy" in line for line in beta.log)   # opened, then refused
-    assert "w is not run while alpha is busy" in hub.notes[0]   # in the overview, back from beta
+    assert "c is not run while alpha is busy" in hub.notes[0]   # in the overview, back from beta
     keys = iter(["q", None])
     hub.screen.read_key = lambda timeout: next(keys)
     assert hub.while_waiting(alpha, 2.0) is True and hub.quitting   # q cancels, then quits
+
+
+class FakeObserver:
+    def stop(self): pass
+    def join(self): pass
+
+
+def test_watch_mode_can_be_switched_off_while_its_own_sync_runs(hub, tmp_path):
+    alpha = hub.projects[0]
+    beta = hub.register(make_project_folder(tmp_path / "work" / "beta", "host:projects/beta/"))
+    alpha.observer, beta.observer = FakeObserver(), FakeObserver()   # both watching; alpha's rsync runs
+    alpha.set_status("syncing…", "busy", "watch")
+    hub.open(alpha)
+    keys = iter(["w", "b", "down", "w", None])
+    hub.screen.read_key = lambda timeout: next(keys)
+    assert hub.while_waiting(alpha, 1.0) is False             # the sync itself carries on
+    assert not alpha.watching and not beta.watching           # switching off runs no rsync, so it is never refused
+    assert alpha.panel.state.startswith("syncing…") and alpha.panel.mode == "idle"
+    assert any("watch off" in line and "Esc" in line for line in alpha.log)
+    assert not any("is not run while" in line for line in alpha.log) and hub.notes[0].startswith("beta:")
+    assert run_state.output is alpha                          # alpha's rsync output still lands in alpha's list
+
+
+def test_watch_mode_switched_on_while_a_sync_runs_waits_for_it(hub, tmp_path):
+    alpha = hub.projects[0]
+    beta = hub.register(make_project_folder(tmp_path / "work" / "beta", "host:projects/beta/"))
+    hub.open(alpha)
+    keys = iter(["w", "b", "down", "w", "w", "w", None])
+    hub.screen.read_key = lambda timeout: next(keys)
+    assert hub.while_waiting(alpha, 1.0) is False
+    assert alpha.watch_queued and alpha.panel.switches["w"] and not alpha.watching   # not refused, not run yet
+    assert any("watch goes on once the sync under way ends" in line for line in alpha.log)
+    assert beta.watch_queued and "beta: watch goes on" in hub.notes[0]   # w, w again (dropped), w
+    keys = iter(["esc", None])
+    hub.screen.read_key = lambda timeout: next(keys)
+    assert hub.while_waiting(alpha, 2.0) is True
+    assert not alpha.watch_queued and beta.watch_queued       # cancelling alpha's sync drops only alpha's
 
 
 def test_another_projects_config_can_be_edited_while_a_sync_runs(hub, tmp_path, monkeypatch):

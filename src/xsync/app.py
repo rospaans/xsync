@@ -84,6 +84,7 @@ class App:
     def remove(self, project: Project):
         """Forget a project. Its files, local and remote, are not touched."""
         project.close()
+        project.stop_probe()
         self.projects.remove(project)
         self.selected = max(0, min(self.selected, len(self.projects) - 1))
         self.save()
@@ -125,6 +126,8 @@ class App:
         while (key := self.screen.read_key(0)) is not None:
             if key == "esc":
                 cancel = True
+                project.watch_queued = False  # watch on would start with the sync just cancelled
+                project.sync_switches()
             elif key == "q":
                 self.quitting = cancel = True
             else:
@@ -135,14 +138,39 @@ class App:
         """Handle a key pressed while `busy` runs rsync: anything that does not run rsync itself.
 
         Editing or forgetting the busy project waits, since its sync uses what they change.
+        Switching watch mode off runs no rsync, so it works for any project, the busy one too.
+        Switching it on does (it catches up first), so that waits until the sync under way ends.
         """
         refused = f"{key} is not run while {busy.name} is busy; press it again once that is done, or Esc to cancel it."
         if self.in_settings:
             if key in ("b", "left", "h"):
                 self.on_settings_key(key)
             return
-        if self.view is None:
-            highlighted = self.projects[self.selected] if self.projects else None
+        target = self.view or (self.projects[self.selected] if self.projects else None)
+        if key == "w" and target is not None and target.watching:
+            if target is busy:
+                busy.stop_watch(running=True)
+                if self.view is None:
+                    self.notes = [f"{busy.name}: watch off; the sync under way still finishes, or Esc cancels it."]
+                    self.draw()
+            elif self.view is None:
+                self.on_overview_key(key)
+            else:
+                self.on_project_key(key)
+        elif key == "w" and target is not None and not target.error:
+            target.watch_queued = not target.watch_queued
+            target.sync_switches()
+            note = (f"watch goes on once the sync under way ends ({'w again or Esc drops that' if target is busy else 'w again drops that'})"
+                    if target.watch_queued else "watch stays off")
+            if self.view is None:
+                self.notes = [f"{target.name}: {note}."]
+                self.draw()
+            else:
+                self.activate(target)
+                emit(note, "dim")
+                self.refresh(target)
+        elif self.view is None:
+            highlighted = target
             if key in ("up", "k", "down", "j", "a", "h", ",") or (key in ("e", "x") and highlighted is not busy):
                 self.on_overview_key(key)
             elif key in ("o", "\r", "\n", "right") and highlighted:
@@ -695,6 +723,11 @@ class App:
                             self.on_overview_key(key)
                         else:
                             self.on_project_key(key)
+                    for project in list(self.projects):
+                        if project.watch_queued and not self.quitting:
+                            project.watch_queued = False
+                            project.touched = True
+                            project.start_watch()
                     now = time.monotonic()
                     for project in list(self.projects):
                         if self.quitting:
@@ -709,3 +742,4 @@ class App:
             state.output = Printer()
             for project in self.projects:
                 project.close()
+                project.stop_probe()

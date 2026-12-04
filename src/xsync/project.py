@@ -3,6 +3,7 @@
 import contextlib
 import os
 import re
+import subprocess
 import threading
 import time
 import tomllib
@@ -16,7 +17,7 @@ from .output import clock, emit, state, warn
 from .remote import SSH_COMMAND, is_ssh_remote, normalize_remote, unsafe_remote_reason
 from .rsync import (
     CANCELLED, CONNECTION_EXIT_CODES, RSYNC, delete_from_remote, is_gnu_rsync3, resolve_rsync, rsync_version,
-    ssh_reachable, sync_batch, sync_full, sync_path,
+    ssh_reachable, start_probe, sync_batch, sync_full, sync_path,
 )
 from .ui import KEY_HELP, PROJECT_KEYS, Panel
 
@@ -24,6 +25,8 @@ from .ui import KEY_HELP, PROJECT_KEYS, Panel
 # Seconds between attempts while a project is offline, and between checks of a host that is up
 RETRY_SECONDS = 10
 HEARTBEAT_SECONDS = 60
+# A probe of the host that has not answered by then counts as no answer (a name lookup can hang)
+PROBE_SECONDS = 20
 # After this many paths were sent in watch mode, the touched folders are checked once things
 # have been quiet for SETTLE_SECONDS; fewer than that are forgotten after FORGET_SECONDS
 BURST_PATHS = 100
@@ -69,6 +72,7 @@ class Project:
         self.deleted: set[str] = set()
         self.lock = threading.Lock()
         self.observer = None
+        self.watch_queued = False  # w was pressed while another sync ran; watch goes on once it ends
         self.offline = False
         self.changes = 0
         self.last_change = ""
@@ -82,6 +86,11 @@ class Project:
         self.burst_at = float("-inf")  # when the last burst was seen
         self.last_event = time.monotonic()
         self.last_flush = self.last_beat = time.monotonic()
+        # The host probe running in the background (see check_connection), since when, and what
+        # its answer is reported as: "announce" says so in the list, "host" as the info row
+        self.probe: subprocess.Popen | None = None
+        self.probe_started = 0.0
+        self.probe_reports: set[str] = set()
         # Files still being written: when each was last sent, and since when each is held back
         self.sent_at: dict[str, tuple[float, tuple]] = {}
         self.held_since: dict[str, float] = {}
@@ -125,6 +134,8 @@ class Project:
         old_excludes = self.exclude_patterns
         self.remote = ""
         self.load()
+        if (self.remote, self.rsync) != before:
+            self.stop_probe()  # it was asking about the old host
         keep_watching = keep_watching and was_watching and not self.error and (self.remote, self.rsync) == before
         if keep_watching:
             self.drop_excluded()
@@ -233,7 +244,7 @@ class Project:
         return f"{self.changes} changes" + (f" · last {self.last_change}" if self.last_change else "")
 
     def sync_switches(self):
-        self.panel.switches = {"w": self.watching, "v": self.verbose}
+        self.panel.switches = {"w": self.watching or self.watch_queued, "v": self.verbose}
 
     def set_status(self, state: str, level: str = "ok", mode: str | None = None):
         """Say what this project is doing. level is ok, busy or problem."""
@@ -497,14 +508,23 @@ class Project:
         self.last_flush = time.monotonic()
         self.sync()
 
-    def stop_watch(self):
+    def stop_watch(self, running: bool = False):
+        """Switch watch mode off. running: this project's rsync is under way; it finishes first,
+        and sets the status once it ends."""
         self.app.activate(self)
         self.close()
-        emit("watch off", "dim")
-        self.rest()
+        if running:
+            emit("watch off; the sync under way still finishes, or Esc cancels it", "dim")
+            self.panel.mode = "idle"
+            self.sync_switches()
+            self.app.refresh(self)
+        else:
+            emit("watch off", "dim")
+            self.rest()
 
     def close(self):
         """Stop watching and forget what was queued."""
+        self.watch_queued = False
         if self.observer is not None:
             self.observer.stop()
             self.observer.join()
@@ -594,8 +614,9 @@ class Project:
         if CANCELLED in codes:
             # Carrying on would send a partial picture; a full sync on the next "watch on" catches up
             self.reached(codes)
-            self.close()
-            emit("watch mode switched off because the sync was cancelled", "yellow")
+            if self.watching:  # unless it was switched off while the sync ran
+                self.close()
+                emit("watch mode switched off because the sync was cancelled", "yellow")
         elif self.reached(codes):
             self.count_changes(before)
             finished = time.monotonic()  # a large file takes a while; what counts is what happens after
@@ -606,7 +627,7 @@ class Project:
             self.unchecked += len(batch) + len(removals)
             if self.unchecked >= BURST_PATHS:
                 self.burst_at = time.monotonic()
-        else:
+        elif self.watching:  # not switched off while the sync ran
             # Keep the changes and try again until the connection is back
             with self.lock:
                 self.pending.update(batch)
@@ -652,25 +673,52 @@ class Project:
             self.unchecked = BURST_PATHS
         self.rest()
 
-    def check_connection(self, announce: bool):
-        """Probe the host; go offline or come back online accordingly."""
-        self.app.activate(self)
+    def check_connection(self, announce: bool, report: str = "announce"):
+        """Start probing the host. It answers in the background, so nothing waits for an
+        unreachable host; poll_probe goes offline or comes back online once it has."""
         if not is_ssh_remote(self.remote):
             if announce:
+                self.app.activate(self)
                 emit("local remote, no connection to check", "dim")
             return
         if announce:
-            self.set_status("connecting…", "busy")
+            self.probe_reports.add(report)
+            if not self.offline:
+                self.set_status("connecting…", "busy")
+        if self.probe is None:
+            self.probe = start_probe(self.remote, self.rsync)
+            self.probe_started = time.monotonic()
+
+    def poll_probe(self):
+        """Act on the host probe's answer, if it has one."""
+        if self.probe is None:
+            return
+        code = self.probe.poll()
+        if code is None:
+            if time.monotonic() - self.probe_started < PROBE_SECONDS:
+                return
+            self.stop_probe()
+            code = 255
+        self.probe, reports, self.probe_reports = None, self.probe_reports, set()
+        self.app.activate(self)
         was_offline = self.offline
-        if ssh_reachable(self.remote, self.rsync, quiet=True):
+        if "host" in reports:
+            emit(f"{'host'.ljust(11)} {'reachable' if code == 0 else 'not reachable'}", "dim")
+        if code == 0:
             self.reached([0])
-            if announce and not was_offline:
+            if "announce" in reports and not was_offline:
                 emit("connection ok", "dim")
             if was_offline and self.watching:
                 self.flush()
         else:
             self.reached([255])
         self.rest()
+
+    def stop_probe(self):
+        if self.probe is not None:
+            self.probe.kill()
+            self.probe.wait()
+            self.probe = None
 
     def show_problems(self):
         self.app.activate(self)
@@ -685,11 +733,10 @@ class Project:
     def show_status(self):
         """List the resolved setup."""
         self.app.activate(self)
-        self.set_status("checking…", "busy")
-        rows, _ = status_rows(self.root, self.config, self.remote, self.rsync, self.version)
+        rows, _ = status_rows(self.root, self.config, self.remote, self.rsync, self.version, probe=False)
         for label, value in rows:
             emit(f"{label.ljust(11)} {value}", "dim")
-        self.rest()
+        self.check_connection(announce=True, report="host")  # its answer follows the other rows
 
     def show_help(self):
         self.app.activate(self)
@@ -702,11 +749,13 @@ class Project:
     def tick(self, now: float):
         """Called a few times a second: send queued changes and check the host when due."""
         self.check_config()
+        self.poll_probe()
         if self.error:
             return
         quiet_for = time.monotonic() - self.last_event
         settled = not self.offline and self.last_event > self.last_flush and quiet_for >= QUIET_SECONDS
-        if self.watching and (settled or now - self.last_flush >= (RETRY_SECONDS if self.offline else self.interval)):
+        # Offline, changes wait for the host probe (below) to see it back, then go at once
+        if self.watching and not self.offline and (settled or now - self.last_flush >= self.interval):
             self.last_flush = now
             self.flush()
         if self.watching and not self.offline and not self.pending and not self.deleted:
@@ -720,13 +769,15 @@ class Project:
                 self.unchecked = 0
         # Notice a dropped connection without waiting for the next change
         in_use = self.touched or self.watching
-        if in_use and now - self.last_beat >= (RETRY_SECONDS if self.offline else HEARTBEAT_SECONDS):
+        if in_use and self.probe is None and now - self.last_beat >= (RETRY_SECONDS if self.offline else HEARTBEAT_SECONDS):
             self.last_beat = now
             self.check_connection(announce=False)
 
 
-def status_rows(repo_root: Path, config: dict, remote: str, rsync: list[str], version: str) -> tuple[list, bool]:
-    """The resolved setup as (label, value) rows, and whether a sync could run."""
+def status_rows(repo_root: Path, config: dict, remote: str, rsync: list[str], version: str,
+                probe: bool = True) -> tuple[list, bool]:
+    """The resolved setup as (label, value) rows, and whether a sync could run.
+    probe=False leaves an SSH host unchecked; whoever asked checks it without waiting."""
     ssh = is_ssh_remote(remote)
     found = re.search(r"version\s+(\S+)", version)
     flavor = f"GNU rsync {found.group(1)}" if is_gnu_rsync3(version) and found else "not GNU rsync 3.x"
@@ -739,7 +790,8 @@ def status_rows(repo_root: Path, config: dict, remote: str, rsync: list[str], ve
     if not ssh:
         reachable = "folder exists" if Path(remote).is_dir() else "folder not found"
     else:
-        reachable = "reachable" if ssh_reachable(remote, rsync, quiet=True) else "not reachable"
+        reachable = "checking…" if not probe else (
+            "reachable" if ssh_reachable(remote, rsync, quiet=True) else "not reachable")
     rows = [
         ("version", f"xsync {__version__}"),
         ("project", str(repo_root)),

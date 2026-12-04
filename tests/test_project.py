@@ -485,3 +485,57 @@ def test_saving_again_a_few_seconds_later_is_sent_at_once(hub):
     assert (Path(project.remote) / "notes.txt").read_text() == "second save, a few seconds later"
     assert not project.held_since and not any("still being written" in line for line in project.log)
     project.observer = None
+
+
+def fake_probes(monkeypatch, *commands):
+    """Stand-ins for the host probe, started one after another: sleep for a host that does not answer."""
+    started = iter(commands)
+    monkeypatch.setattr(project_module, "start_probe", lambda remote, rsync: subprocess.Popen(next(started)))
+
+
+def answer(project):
+    project.probe.wait()
+    project.poll_probe()
+
+
+def test_checking_the_host_never_holds_up_the_screen(hub, tmp_path, monkeypatch):
+    project = hub.register(make_project_folder(tmp_path / "work" / "beta", "host:projects/beta/"))
+    fake_probes(monkeypatch, ["sleep", "30"], ["false"], ["true"])
+    started = time.monotonic()
+    project.check_connection(announce=True)                # r
+    project.tick(time.monotonic())
+    assert time.monotonic() - started < 1                   # neither waits for the host
+    assert project.panel.state == "connecting…" and not project.offline
+
+    project.probe_started -= project_module.PROBE_SECONDS   # no answer for too long: counts as none
+    project.tick(time.monotonic())
+    assert project.probe is None and project.offline
+
+    project.check_connection(announce=False)                # the heartbeat
+    answer(project)
+    assert project.offline
+
+    flushed = []
+    monkeypatch.setattr(project, "flush", lambda: flushed.append(True))
+    project.observer = object()                             # as if watching
+    try:
+        project.last_flush = 0
+        project.tick(time.monotonic())                      # offline: changes wait for the host
+        assert flushed == [] and project.probe is None
+        project.check_connection(announce=False)
+        answer(project)
+        assert not project.offline and flushed == [True]    # back: what waited goes at once
+    finally:
+        project.observer = None
+    assert any("reconnected" in line for line in project.log)
+
+
+def test_info_lists_at_once_and_adds_the_host_when_it_answers(hub, tmp_path, monkeypatch):
+    project = hub.register(make_project_folder(tmp_path / "work" / "beta", "host:projects/beta/"))
+    fake_probes(monkeypatch, ["false"])
+    project.show_status()
+    rows = [line.split("  ", 1)[1] for line in project.log]
+    assert any(row.startswith("host") and "checking…" in row for row in rows)
+    assert any(row.startswith("watch mode") for row in rows)   # the rows after it are there already
+    answer(project)
+    assert project.log[-2].split("  ", 1)[1].split() == ["host", "not", "reachable"]
